@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local LLM chat</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 16px; }
+  textarea { width: 100%; box-sizing: border-box; }
+  .msg { white-space: pre-wrap; padding: 8px 12px; margin: 8px 0; border-radius: 6px; background: #f1f1f1; }
+  .user { background: #dbeafe; }
+  .meta, .thinking { color: #666; font-size: 13px; white-space: pre-wrap; }
+  canvas { max-width: 100%; display: block; margin: 8px 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { border: 1px solid #ccc; padding: 4px 6px; text-align: right; }
+  .controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>Local LLM chat</h1>
+<div class="controls">
+  <label>Model <select id="model"></select></label>
+  <label><input type="checkbox" id="think"> Reasoning</label>
+  <button id="clear">New chat</button>
+</div>
+<p class="meta">Commands: <span id="commands"></span></p>
+<details open>
+  <summary>System prompt (sent with every question)</summary>
+  <textarea id="system" rows="2" placeholder="For example: Answer in one sentence"></textarea>
+</details>
+<div id="chat"></div>
+<textarea id="prompt" rows="3" placeholder="Ask something (Ctrl+Enter sends). With Detect objects: what to look for"></textarea>
+<div class="controls">
+  <input type="file" id="file" accept="image/*">
+  <button id="send">Send</button>
+  <button id="detect">Detect objects</button>
+</div>
+<h2>Statistics</h2>
+<p id="totals" class="meta"></p>
+<table>
+  <thead><tr><th>Time</th><th>Model</th><th>Mode</th><th>Input tokens</th><th>Output tokens</th><th>Tokens/s</th><th>First token s</th><th>Total s</th><th>Load s</th></tr></thead>
+  <tbody id="history"></tbody>
+</table>
+<script>
+const $ = id => document.getElementById(id);
+const COLUMNS = ["time", "model", "mode", "prompt_tokens", "output_tokens", "tokens_per_s", "first_token_s", "total_s", "load_s"];
+let messages = [];
+let skills = {};
+let skill = null; // active until /off or New chat
+
+// textContent everywhere: model output is never treated as HTML.
+function add(tag, parent, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  parent.appendChild(el);
+  return el;
+}
+
+// Downscaling keeps CPU time low; drawing to a canvas also applies the photo's rotation.
+async function readImage(file) {
+  const img = new Image();
+  img.src = URL.createObjectURL(file);
+  await img.decode();
+  const scale = Math.min(1, 1024 / Math.max(img.width, img.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(img.width * scale);
+  canvas.height = Math.round(img.height * scale);
+  canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+  URL.revokeObjectURL(img.src);
+  return canvas;
+}
+
+function drawBoxes(canvas, boxes) {
+  const ctx = canvas.getContext("2d");
+  ctx.lineWidth = 3;
+  ctx.font = "18px system-ui";
+  for (const { label, box } of boxes) {
+    const [x1, y1, x2, y2] = box.map((v, i) => v / 1000 * (i % 2 ? canvas.height : canvas.width));
+    ctx.strokeStyle = "#e11d48";
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    ctx.fillStyle = "#e11d48";
+    ctx.fillRect(x1, y1, ctx.measureText(label).width + 8, 22);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(label, x1 + 4, y1 + 17);
+  }
+}
+
+function showCommands() {
+  const names = Object.keys(skills).map(name => "/" + name);
+  $("commands").textContent = [...names, "/off", "/compact"].join("  ") + (skill ? `   (active: ${skill})` : "");
+}
+
+// Returns [mode, text], or null when the command needed no model call.
+function command(text) {
+  const [, name, rest] = text.match(/^\/(\S+)\s*([\s\S]*)$/) || [];
+  if (!name) return ["chat", text];
+  if (name === "compact") {
+    if (messages.length) return ["compact", "/compact"];
+    alert("Nothing to compact yet");
+    return null;
+  }
+  if (name !== "off" && !Object.hasOwn(skills, name)) {
+    alert("Unknown command: /" + name);
+    return null;
+  }
+  skill = name === "off" ? null : name;
+  showCommands();
+  if (rest) return ["chat", rest];
+  $("prompt").value = "";
+  return null;
+}
+
+async function send(mode) {
+  const file = mode === "compact" ? null : $("file").files[0];
+  let text = $("prompt").value.trim();
+  if (mode === "chat") {
+    const parsed = command(text);
+    if (!parsed) return;
+    [mode, text] = parsed;
+    if (mode === "compact") return send("compact");
+  }
+  if (mode === "compact") text = "/compact";
+  if (mode === "detect" ? !file : !text) return alert(mode === "detect" ? "Choose an image first" : "Type a question first");
+  $("send").disabled = $("detect").disabled = true;
+
+  const message = { role: "user", content: text };
+  add("div", $("chat"), "msg user", mode === "detect" ? "Detect objects" + (text ? ": " + text : "") : text);
+  let canvas, answer = "", failed = true;
+  const box = add("div", $("chat"), "msg");
+  const thinking = add("div", box, "thinking");
+  const output = add("div", box, "", "Waiting for the model...");
+  const meta = add("div", box, "meta");
+  try {
+    if (file) {
+      canvas = await readImage(file);
+      message.images = [canvas.toDataURL("image/jpeg", 0.9).split(",")[1]];
+      box.before(canvas);
+    }
+    const response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: $("model").value, think: $("think").checked, mode, skill, system: $("system").value,
+                             messages: mode === "detect" ? [message] : mode === "compact" ? messages : [...messages, message] }),
+    });
+    if (!response.ok) throw new Error(await response.text());
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const lines = (buffer + value).split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        const event = JSON.parse(line);
+        if (event.type === "error") throw new Error(event.error);
+        if (event.type === "token") {
+          answer += event.content;
+          thinking.textContent += event.thinking;
+          output.textContent = answer;
+        } else {
+          failed = false;
+          const s = event.stats;
+          meta.textContent = `${s.prompt_tokens} input / ${s.output_tokens} output tokens, ${s.tokens_per_s} tokens/s, ${s.total_s} s`;
+          if (event.boxes) {
+            drawBoxes(canvas, event.boxes);
+            if (!event.boxes.length) meta.textContent += " (no usable boxes in the reply)";
+          }
+        }
+      }
+    }
+    if (failed) throw new Error("The reply ended early");
+    if (mode === "chat") {
+      messages.push(message, { role: "assistant", content: answer });
+      $("prompt").value = "";
+      $("file").value = "";
+    } else if (mode === "compact") {
+      // A user/assistant pair, because a system message is only valid as the first message.
+      messages = [{ role: "user", content: "Summary of our conversation so far:\n" + answer },
+                  { role: "assistant", content: "Understood." }];
+      $("prompt").value = "";
+      meta.textContent += " (history replaced by this summary)";
+    }
+  } catch (error) {
+    output.textContent = "Error: " + error.message;
+  }
+  $("send").disabled = $("detect").disabled = false;
+  loadStats();
+}
+
+async function loadStats() {
+  const rows = await (await fetch("/api/stats")).json();
+  $("history").replaceChildren();
+  for (const row of rows) {
+    const tr = add("tr", $("history"));
+    for (const column of COLUMNS) add("td", tr, "", row[column]);
+  }
+  const sum = key => rows.reduce((total, row) => total + row[key], 0);
+  $("totals").textContent = `Last ${rows.length} requests: ${sum("prompt_tokens")} input and ${sum("output_tokens")} output tokens`;
+}
+
+async function loadModels() {
+  const response = await fetch("/api/models");
+  const names = response.ok ? await response.json() : [];
+  for (const name of names) add("option", $("model"), "", name);
+  if (!names.length) add("div", $("chat"), "msg", "No models yet. Wait for the download to finish, then reload.");
+}
+
+$("send").onclick = () => send("chat");
+$("detect").onclick = () => send("detect");
+$("clear").onclick = () => { messages = []; skill = null; showCommands(); $("chat").replaceChildren(); $("file").value = ""; };
+$("prompt").onkeydown = e => { if (e.key === "Enter" && e.ctrlKey && !$("send").disabled) send("chat"); };
+async function loadSkills() {
+  skills = await (await fetch("/api/skills")).json();
+  showCommands();
+}
+
+loadSkills();
+loadModels();
+loadStats();
+</script>
+</body>
+</html>
